@@ -24,6 +24,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.route_trace import (
+    RouteTraceSender,
+    maybe_create_route_trace_sender,
+)
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -131,6 +135,9 @@ class Scheduler(SchedulerInterface):
                 self.vllm_config.kv_transfer_config.kv_load_failure_policy
             )
             self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
+        self.route_trace_sender: RouteTraceSender | None = (
+            maybe_create_route_trace_sender(vllm_config)
+        )
 
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,
@@ -1380,6 +1387,7 @@ class Scheduler(SchedulerInterface):
                 and req_id in model_runner_output.routed_experts_dict
             ):
                 routed_experts = model_runner_output.routed_experts_dict[req_id]
+                self._maybe_enqueue_route_trace(request, routed_experts)
             finish_reason = None
             if stopped:
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
@@ -1922,6 +1930,32 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
             self.connector.shutdown()
+        if self.route_trace_sender is not None:
+            self.route_trace_sender.close()
+
+    def _maybe_enqueue_route_trace(
+        self,
+        request: Request,
+        routed_experts: Any,
+    ) -> None:
+        if self.route_trace_sender is None:
+            return
+        if request.kv_transfer_params is None:
+            return
+
+        transfer_id = request.kv_transfer_params.get(
+            "route_trace_transfer_id",
+            request.kv_transfer_params.get("transfer_id"),
+        )
+        if not transfer_id:
+            return
+
+        self.route_trace_sender.enqueue(
+            transfer_id=str(transfer_id),
+            request_id=request.request_id,
+            routed_experts=routed_experts,
+            prompt_len=request.num_prompt_tokens,
+        )
 
     ########################################################################
     # KV Connector Related Methods

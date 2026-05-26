@@ -88,6 +88,24 @@ def test_cold_miss_and_warm_hit(num_experts: int, capacity: int, dtype: torch.dt
     assert provider.misses == prev_misses
 
 
+def test_prewarm_uses_cache_path_and_filters_invalid_ids():
+    provider, w13, w2, _ = _make_provider(num_experts=8, capacity=4)
+
+    provider.prewarm([2, 2, 3, -1, 99])
+
+    assert provider.misses == 2
+    assert provider.hits == 0
+    assert set(provider._lru) == {2, 3}
+    for eid in [2, 3]:
+        slot = provider._lru[eid][0]
+        torch.testing.assert_close(provider.buf_w13[slot].cpu(), w13[eid])
+        torch.testing.assert_close(provider.buf_w2[slot].cpu(), w2[eid])
+
+    provider.prewarm([3, 2])
+    assert provider.hits == 2
+    assert provider.misses == 2
+
+
 @pytest.mark.parametrize("num_experts", NUM_EXPERTS)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_cache_full_equals_num_experts(num_experts: int, dtype: torch.dtype):

@@ -37,6 +37,11 @@ from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+from vllm.distributed.kv_transfer.kv_connector.v1.route_trace import (
+    RouteTraceReceiver,
+    get_route_trace_config,
+    maybe_create_route_trace_receiver,
+)
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -439,6 +444,26 @@ class GPUModelRunner(
         # Set to True after init_routed_experts_capturer() completes.
         # Prevents routed experts code from running during profiling/dummy run.
         self.routed_experts_initialized = False
+        self.route_trace_receiver: RouteTraceReceiver | None = None
+        route_trace_config = get_route_trace_config(vllm_config)
+        if route_trace_config.enabled and route_trace_config.role == "consumer":
+            if (
+                parallel_config.pipeline_parallel_size > 1
+                or parallel_config.tensor_parallel_size > 1
+                or parallel_config.data_parallel_size > 1
+            ):
+                logger.warning(
+                    "Route trace receiver is disabled for PP/TP/DP > 1. "
+                    "Current sizes: PP=%d, TP=%d, DP=%d.",
+                    parallel_config.pipeline_parallel_size,
+                    parallel_config.tensor_parallel_size,
+                    parallel_config.data_parallel_size,
+                )
+            else:
+                self.route_trace_receiver = maybe_create_route_trace_receiver(
+                    vllm_config
+                )
+        self._route_trace_moe_layers: dict[int, Any] | None = None
         self.max_model_len = model_config.max_model_len
 
         # Always set to false after the first forward pass
@@ -1069,6 +1094,84 @@ class GPUModelRunner(
             stream = torch.cuda.Stream()
             self.async_output_copy_stream = stream
         return stream
+
+    def _maybe_prewarm_expert_cache_from_route_trace(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        if (
+            self.route_trace_receiver is None
+            or self.offload_config.moe_expert_cache_size <= 0
+        ):
+            return
+
+        for req_id in scheduler_output.num_scheduled_tokens:
+            req_state = self.requests.get(req_id)
+            if req_state is None or req_state.sampling_params is None:
+                continue
+
+            extra_args = req_state.sampling_params.extra_args or {}
+            kv_transfer_params = extra_args.get("kv_transfer_params")
+            if not isinstance(kv_transfer_params, dict):
+                continue
+
+            transfer_id = kv_transfer_params.get(
+                "route_trace_transfer_id",
+                kv_transfer_params.get("transfer_id"),
+            )
+            if transfer_id is None:
+                continue
+
+            summary = self.route_trace_receiver.pop_summary(
+                str(transfer_id), require_complete=True
+            )
+            if summary is None:
+                continue
+            self._prewarm_expert_cache_from_route_summary(summary)
+
+    def _prewarm_expert_cache_from_route_summary(self, summary: Any) -> None:
+        warmed = 0
+        for layer_id, layer in self._get_route_trace_moe_layers().items():
+            provider = getattr(layer, "expert_weight_provider", None)
+            if provider is None:
+                continue
+            capacity = int(getattr(provider, "capacity", 0))
+            expert_ids = summary.top_experts(layer_id, capacity)
+            if not expert_ids:
+                continue
+            try:
+                provider.prewarm(expert_ids)
+                warmed += len(expert_ids)
+            except Exception:
+                logger.warning_once(
+                    "Failed to prewarm MoE expert cache from route trace for "
+                    "transfer_id=%s layer_id=%s.",
+                    summary.transfer_id,
+                    layer_id,
+                )
+
+        if warmed:
+            logger.debug(
+                "Prewarmed %d MoE expert-cache entries from route trace "
+                "transfer_id=%s.",
+                warmed,
+                summary.transfer_id,
+            )
+
+    def _get_route_trace_moe_layers(self) -> dict[int, Any]:
+        layers = self._route_trace_moe_layers
+        if layers is not None:
+            return layers
+
+        layers = {}
+        model = self.get_model()
+        for module in model.modules():
+            if (
+                hasattr(module, "moe_layer_id")
+                and getattr(module, "expert_weight_provider", None) is not None
+            ):
+                layers[int(module.moe_layer_id)] = module
+        self._route_trace_moe_layers = layers
+        return layers
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
         """Update the cached states and the persistent batch with the scheduler
@@ -3897,6 +4000,7 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
+            self._maybe_prewarm_expert_cache_from_route_trace(scheduler_output)
 
             if has_ec_transfer() and not get_ec_transfer().is_consumer:
                 with self.maybe_get_ec_connector_output(
@@ -6005,6 +6109,10 @@ class GPUModelRunner(
 
         # Calls torch.accelerator.synchronize()
         self._cleanup_profiling_kv_cache()
+        if self.route_trace_receiver is not None:
+            self.route_trace_receiver.close()
+            self.route_trace_receiver = None
+        self._route_trace_moe_layers = None
         self.compilation_config.static_forward_context.clear()
         self.model = None  # type: ignore[assignment]
         _ROPE_DICT.clear()

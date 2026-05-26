@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import torch
@@ -134,6 +135,37 @@ class CachedWeightProvider:
         if expert_id in self._lru:
             entry = self._lru.pop(expert_id)
             self._free_slots.append(entry[0])
+
+    def prewarm(self, expert_ids: Iterable[int]) -> None:
+        """Best-effort cache seeding for predicted expert IDs.
+
+        This intentionally goes through :meth:`prepare` so route-trace prewarming
+        uses the same copy path, mapping updates, and LRU accounting as normal
+        decode-time cache misses.
+        """
+        if self.capacity <= 0:
+            return
+
+        unique_ids: list[int] = []
+        seen: set[int] = set()
+        for expert_id in expert_ids:
+            expert_id = int(expert_id)
+            if expert_id < 0 or expert_id >= self._num_experts or expert_id in seen:
+                continue
+            unique_ids.append(expert_id)
+            seen.add(expert_id)
+            if len(unique_ids) == self.capacity:
+                break
+
+        if not unique_ids:
+            return
+
+        topk_ids = torch.tensor(
+            unique_ids,
+            dtype=torch.int64,
+            device=self._mapping.device,
+        ).view(-1, 1)
+        self.prepare(topk_ids)
 
     @torch.compiler.disable
     def prepare(self, topk_ids: torch.Tensor) -> ExpertWeightResult:
